@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="ru">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Pipe</title>
+    <style>
+        :root{color-scheme:light dark;--bg:light-dark(#eef2f3,#132025);--card:light-dark(#fff,#1b2b31);--ink:light-dark(#152a30,#e3eef0);--line:light-dark(#b9cbd0,#38535c);--pipe:light-dark(#00707c,#4cc3cf);--bad:light-dark(#a82a1f,#ff9b8f)}
+        body{margin:0 auto;max-width:46rem;padding:1.5rem 1rem;background:var(--bg);color:var(--ink);font:1rem/1.5 system-ui,sans-serif}
+        header,.row{display:flex;gap:.75rem;align-items:center;justify-content:space-between}
+        h1{margin:0;color:var(--pipe);font-size:2rem}
+        section{margin-top:1.5rem;padding-left:1rem;border-left:6px solid var(--pipe)}
+        textarea{box-sizing:border-box;width:100%;min-height:8rem;padding:.6rem;background:var(--card);color:inherit;border:1px solid var(--line);font:inherit}
+        button{font:inherit;padding:.4rem .9rem;border:1px solid var(--pipe);border-radius:4px;background:transparent;color:var(--pipe);cursor:pointer}
+        button.primary{background:var(--pipe);color:var(--bg)}
+        button:disabled{opacity:.4;cursor:default}
+        ul{list-style:none;padding:0}
+        li{display:flex;gap:.75rem;justify-content:space-between;align-items:center;padding:.5rem 0;border-bottom:1px solid var(--line)}
+        li>:first-child{overflow-wrap:anywhere;min-width:0}
+        a{color:var(--pipe)}
+        #msg{min-height:1.5rem}
+        #msg.bad{color:var(--bad)}
+    </style>
+</head>
+<body>
+<header>
+    <h1>Pipe</h1>
+    <a href="/logout">Выйти</a>
+</header>
+<p id="msg" role="status"></p>
+
+<section>
+    <label for="urls">Ссылки для обработки, по одной на строку</label>
+    <textarea id="urls"></textarea>
+    <button id="start" class="primary" disabled>Запустить обработку</button>
+</section>
+
+<section>
+    <div class="row"><h2>Ссылки workspace</h2><button id="refresh" disabled>Обновить</button></div>
+    <ul id="links"></ul>
+    <div class="row"><button id="prev" disabled>Назад</button><span id="pos"></span><button id="next" disabled>Вперёд</button></div>
+</section>
+
+<script>
+    const $ = id => document.getElementById(id);
+    let ws, page = 0;
+
+    const csrf = () => decodeURIComponent(document.cookie.match(/(?:^|; )XSRF-TOKEN=([^;]*)/)?.[1] ?? '');
+    const say = (text, bad) => { $('msg').textContent = text; $('msg').className = bad ? 'bad' : ''; };
+
+    async function api(path, method = 'GET', body) {
+      const headers = { Accept: 'application/json' };
+      if (method !== 'GET') headers['X-XSRF-TOKEN'] = csrf();
+      if (body) headers['Content-Type'] = 'application/json';
+      const res = await fetch('/api/pipe' + path, { method, headers, body: body && JSON.stringify(body) });
+      if (res.status === 401) {
+        location.assign('/oauth2/authorization/keycloak');
+        return new Promise(() => {});
+      }
+      if (!res.ok) {
+        const known = { 400: 'Проверьте введённые данные.', 403: 'Доступ запрещён. Перезагрузите страницу.',
+          404: 'Не найдено. Обновите список.', 409: 'Workspace уже занят обработкой.' };
+        throw Object.assign(new Error(known[res.status] ?? `Ошибка сервера (${res.status}). Повторите позже.`), { status: res.status });
+      }
+      return res.status === 202 || res.status === 204 ? null : res.json();
+    }
+
+    const run = fn => async () => { try { say(''); await fn(); } catch (e) { say(e.message, true); } };
+
+    async function load() {
+      const data = await api(`/link/workspace/${ws}?page=${page}&size=20&sort=id,desc`);
+      const total = data.page.totalPages ?? 0;
+      if (page > 0 && page >= total) { page = Math.max(total - 1, 0); return load(); }
+      $('links').replaceChildren(...data.content.map(row));
+      if (!data.content.length) $('links').textContent = 'Пока пусто. Добавьте ссылки выше и запустите обработку.';
+      $('pos').textContent = total ? `${page + 1} из ${total}` : '';
+      $('prev').disabled = page === 0;
+      $('next').disabled = page + 1 >= total;
+    }
+
+    function row({ id, downloadLink }) {
+      const li = document.createElement('li');
+      const safe = /^https?:\/\//i.test(downloadLink);
+      const text = document.createElement(safe ? 'a' : 'span');
+      text.textContent = downloadLink;
+      if (safe) Object.assign(text, { href: downloadLink, target: '_blank', rel: 'noopener noreferrer' });
+      const del = document.createElement('button');
+      del.textContent = 'Удалить';
+      del.onclick = run(async () => {
+        if (!confirm('Удалить ссылку и скачанные по ней файлы?')) return;
+        await api(`/link/${id}`, 'DELETE');
+        await load();
+        say('Ссылка удалена.');
+      });
+      li.append(text, del);
+      return li;
+    }
+
+    $('start').onclick = run(async () => {
+      const urls = [...new Set($('urls').value.split('\n').map(s => s.trim()).filter(Boolean))];
+      if (!urls.length) return say('Добавьте хотя бы одну ссылку.', true);
+      $('start').disabled = true;
+      try {
+        await api(`/workspace/${ws}/work`, 'POST', { urls });
+        $('urls').value = '';
+        say('Принято в обработку. Нажмите «Обновить», чтобы проверить список.');
+        await load();
+      } finally { $('start').disabled = false; }
+    });
+
+    $('refresh').onclick = run(load);
+    $('prev').onclick = run(() => { page--; return load(); });
+    $('next').onclick = run(() => { page++; return load(); });
+
+    run(async () => {
+      ws = (await api('/workspace', 'POST')).id;
+      $('start').disabled = $('refresh').disabled = false;
+      await load();
+    })();
+</script>
+</body>
+</html>
